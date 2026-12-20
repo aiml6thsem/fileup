@@ -1,13 +1,13 @@
-import io
 import os
+import tempfile
 import uuid
 import zipfile
 from datetime import datetime
 
 from flask import (
     Flask,
-    abort,
     flash,
+    jsonify,
     redirect,
     render_template_string,
     request,
@@ -27,7 +27,31 @@ os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
 app.config["UPLOAD_FOLDER"] = UPLOAD_FOLDER
 app.config["MAX_CONTENT_LENGTH"] = 100 * 1024 * 1024  # 100 MB per request
-app.config["SECRET_KEY"] = os.environ.get("SECRET_KEY", os.urandom(24))  # needed for flash messages
+
+
+def load_secret_key():
+    """Use SECRET_KEY env var if set; otherwise persist a random key so flashes survive restarts."""
+    env_key = os.environ.get("SECRET_KEY")
+    if env_key:
+        return env_key
+    key_file = os.path.join(BASE_DIR, ".secret_key")
+    try:
+        with open(key_file, "rb") as fh:
+            data = fh.read()
+            if data:
+                return data
+    except OSError:
+        pass
+    key = os.urandom(24)
+    try:
+        with open(key_file, "wb") as fh:
+            fh.write(key)
+    except OSError:
+        pass
+    return key
+
+
+app.config["SECRET_KEY"] = load_secret_key()  # needed for flash messages
 
 
 HTML_TEMPLATE = """
@@ -304,7 +328,8 @@ def upload_file():
 def download_file(filename):
     path = safe_existing_path(filename)
     if path is None:
-        abort(404)
+        flash("That file was not found. It may have been deleted.", "error")
+        return redirect(url_for("index"))
     return send_from_directory(UPLOAD_FOLDER, os.path.basename(path), as_attachment=True)
 
 
@@ -315,10 +340,20 @@ def download_all():
         flash("There are no files to download.", "error")
         return redirect(url_for("index"))
 
-    buffer = io.BytesIO()
+    # Spool to disk for big archives instead of holding everything in RAM.
+    buffer = tempfile.SpooledTemporaryFile(max_size=20 * 1024 * 1024)
+    added = 0
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
         for f in files:
-            zf.write(os.path.join(UPLOAD_FOLDER, f["name"]), arcname=f["name"])
+            try:
+                zf.write(os.path.join(UPLOAD_FOLDER, f["name"]), arcname=f["name"])
+                added += 1
+            except OSError:
+                continue  # file was deleted meanwhile
+    if not added:
+        buffer.close()
+        flash("There are no files to download.", "error")
+        return redirect(url_for("index"))
     buffer.seek(0)
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     return send_file(
@@ -350,11 +385,37 @@ def too_large(_e):
     return redirect(url_for("index"))
 
 
+@app.route("/ping")
+def ping():
+    """Lightweight keep-alive endpoint for uptime pingers."""
+    return "pong", 200
+
+
+@app.route("/health")
+def health():
+    """Health check (usable as Render's Health Check Path)."""
+    writable = os.path.isdir(UPLOAD_FOLDER) and os.access(UPLOAD_FOLDER, os.W_OK)
+    status = "ok" if writable else "error"
+    return jsonify(status=status, uploads_writable=writable), (200 if writable else 500)
+
+
+@app.route("/favicon.ico")
+def favicon():
+    # Browsers request this automatically; answer quietly instead of triggering a 404.
+    return "", 204
+
+
 @app.errorhandler(404)
 def not_found(_e):
-    flash("That file or page was not found.", "error")
-    return redirect(url_for("index"))
+    # Return a real 404. Do NOT flash + redirect here: browsers/bots request favicon.ico,
+    # robots.txt, scanners probe random paths, and every one of those used to queue a
+    # "not found" flash that then showed up on the next home page visit.
+    return (
+        "<!DOCTYPE html><meta charset='utf-8'><title>Not found</title>"
+        "<p>Page not found. <a href='/'>Go to the home page</a>.</p>",
+        404,
+    )
 
 
 if __name__ == "__main__":
-    app.run(debug=False, host="0.0.0.0", port=8000)
+    app.run(debug=False, host="0.0.0.0", port=int(os.environ.get("PORT", 8000)))
